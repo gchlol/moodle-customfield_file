@@ -34,6 +34,11 @@ defined('MOODLE_INTERNAL') || die;
 class data_controller extends \core_customfield\data_controller {
 
     /**
+     * The longest list of file names that is kept, which is as long as charvalue can be.
+     */
+    const MAX_REMEMBERED_LENGTH = 1333;
+
+    /**
      * Return the name of the field where the information is stored
      * @return string
      */
@@ -84,6 +89,76 @@ class data_controller extends \core_customfield\data_controller {
         );
 
         parent::instance_form_save($datanew);
+        $this->remember_files();
+    }
+
+    /**
+     * Keep the names of the data's files in its charvalue, so showing them needs no file lookup.
+     *
+     * The names are kept with the data's id, as "<id>/" followed by a JSON list of them. A copy of the data, for example
+     * from a restore, has another id, so it looks its files up instead. So do data with more names than charvalue holds.
+     */
+    private function remember_files(): void {
+        $names = array_map(fn(\stored_file $file) => $file->get_filename(), array_values($this->get_files()));
+        $remembered = self::remembered_files($this->get('id'), $names);
+        if (\core_text::strlen($remembered) > self::MAX_REMEMBERED_LENGTH) {
+            $remembered = '';
+        }
+
+        $this->data->set('charvalue', $remembered);
+        $this->data->save();
+    }
+
+    /**
+     * What is kept in charvalue for a data's files.
+     *
+     * @param int $dataid
+     * @param string[] $filenames
+     * @return string
+     */
+    public static function remembered_files(int $dataid, array $filenames): string {
+        return $dataid . '/' . json_encode(array_values($filenames));
+    }
+
+    /**
+     * The data's files, in the order they are shown.
+     *
+     * @return \stored_file[]
+     */
+    private function get_files(): array {
+        return get_file_storage()->get_area_files($this->get_context()->id, 'customfield_file', 'value', $this->get('id'),
+            'timemodified', false);
+    }
+
+    /**
+     * The urls and names of the data's files.
+     *
+     * Reports show these on every row, so they come from the names kept in charvalue when there are some, rather than
+     * from looking in the file area.
+     *
+     * @return \stdClass[] Each with url and filename.
+     */
+    private function get_shown_files(): array {
+        $prefix = $this->get('id') . '/';
+        $remembered = (string)$this->get('charvalue');
+        if ($this->get('id') && str_starts_with($remembered, $prefix)) {
+            $names = json_decode(substr($remembered, strlen($prefix)));
+            if (is_array($names)) {
+                $contextid = $this->get('contextid') ?: $this->get_context()->id;
+                return array_map(fn($name) => (object)[
+                    'url' => moodle_url::make_pluginfile_url($contextid, 'customfield_file', 'value', $this->get('id'), '/',
+                        $name),
+                    'filename' => $name,
+                ], $names);
+            }
+        }
+
+        return array_map(fn(\stored_file $file) => (object)[
+            'url' => moodle_url::make_pluginfile_url($file->get_contextid(),
+                $file->get_component(), $file->get_filearea(), $file->get_itemid(), $file->get_filepath(),
+                $file->get_filename()),
+            'filename' => $file->get_filename(),
+        ], array_values($this->get_files()));
     }
 
     /**
@@ -138,22 +213,10 @@ class data_controller extends \core_customfield\data_controller {
     public function export_value() {
         global $OUTPUT, $PAGE;
 
-        $context = $this->get_context();
-        $fs = get_file_storage();
-
-        $files = $fs->get_area_files($context->id, 'customfield_file', "value",
-            $this->get('id'),
-            'timemodified',
-            false);
-
         $data = [];
 
-        foreach ($files as $file) {
-            $url = moodle_url::make_pluginfile_url($file->get_contextid(),
-                $file->get_component(), $file->get_filearea(), $file->get_itemid(), $file->get_filepath(),
-                $file->get_filename());
-            $filename = $file->get_filename();
-            $data[] = (object)['url' => $url->out(false), 'filename' => $filename];
+        foreach ($this->get_shown_files() as $file) {
+            $data[] = (object)['url' => $file->url->out(false), 'filename' => $file->filename];
         }
         $model = (object)['files' => $data];
 

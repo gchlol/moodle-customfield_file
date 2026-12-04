@@ -24,6 +24,7 @@
  */
 
 use core\task\manager;
+use customfield_file\data_controller;
 use customfield_file\task\update_file_context;
 
 /**
@@ -33,11 +34,48 @@ use customfield_file\task\update_file_context;
  * @return bool result
  */
 function xmldb_customfield_file_upgrade($oldversion) {
+    global $DB;
 
     if ($oldversion < 2023121401) {
         // Add adhoc task to update contextid in file records.
         manager::queue_adhoc_task(new update_file_context());
         upgrade_plugin_savepoint(true, 2023121401, 'customfield', 'file');
+    }
+
+    if ($oldversion < 2026120400) {
+        // Keep the names of each data's files in its charvalue, so showing them needs no file lookup.
+        $sql = "SELECT d.id, f.filename
+                  FROM {customfield_data} d
+                  JOIN {customfield_field} cf ON cf.id = d.fieldid AND cf.type = 'file'
+             LEFT JOIN {files} f ON f.component = 'customfield_file' AND f.filearea = 'value'
+                       AND f.itemid = d.id AND f.contextid = d.contextid AND f.filename <> '.'
+              ORDER BY d.id, f.timemodified, f.id";
+        $names = [];
+        $save = function(int $dataid, array $filenames) use ($DB) {
+            $remembered = data_controller::remembered_files($dataid, $filenames);
+            if (core_text::strlen($remembered) > data_controller::MAX_REMEMBERED_LENGTH) {
+                $remembered = '';
+            }
+            $DB->set_field('customfield_data', 'charvalue', $remembered, ['id' => $dataid]);
+        };
+        $records = $DB->get_recordset_sql($sql);
+        $currentid = null;
+        foreach ($records as $record) {
+            if ($currentid !== null && $currentid != $record->id) {
+                $save($currentid, $names);
+                $names = [];
+            }
+            $currentid = (int)$record->id;
+            if ($record->filename !== null) {
+                $names[] = $record->filename;
+            }
+        }
+        if ($currentid !== null) {
+            $save($currentid, $names);
+        }
+        $records->close();
+
+        upgrade_plugin_savepoint(true, 2026120400, 'customfield', 'file');
     }
 
     return true;
